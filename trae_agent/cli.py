@@ -4,6 +4,7 @@
 """Command Line Interface for Trae Agent."""
 
 import asyncio
+import contextlib
 import os
 import shutil
 import subprocess
@@ -17,14 +18,41 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from saga_planner import SagaExecution, SagaPlanner
+from saga_planner.exceptions import SagaCompensationError, SagaExecutionError
+
 from trae_agent.agent import Agent
 from trae_agent.utils.cli import CLIConsole, ConsoleFactory, ConsoleMode, ConsoleType
 from trae_agent.utils.config import Config, TraeAgentConfig
+from trae_agent.utils.saga_clients import (
+    FilesystemServiceClient,
+    GitServiceClient,
+    NeonServiceClient,
+    TestingServiceClient,
+)
 
 # Load environment variables
 _ = load_dotenv()
 
 console = Console()
+
+
+def determine_default_branch(repo_path: str) -> str:
+    """Best-effort detection of the repository's primary branch."""
+
+    for candidate in ("main", "master"):
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "--verify", candidate],
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            break
+        if result.returncode == 0:
+            return candidate
+    return "master"
 
 
 def resolve_config_file(config_file: str) -> str:
@@ -352,27 +380,82 @@ def run(
             console.print(f"[red]Error changing directory: {e}[/red]")
             sys.exit(1)
 
+    task_args_base: dict[str, str] = {
+        "project_path": working_dir,
+        "issue": task,
+        "must_patch": "true" if must_patch else "false",
+        "patch_path": patch_path,
+    }
+
+    # Set up agent context for rich console if applicable
+    if selected_console_type == ConsoleType.RICH and hasattr(cli_console, "set_agent_context"):
+        cli_console.set_agent_context(agent, config.trae_agent, config_file, trajectory_file)
+
+    base_branch = determine_default_branch(working_dir)
+    git_client = GitServiceClient(working_dir, base_branch=base_branch)
+    neon_client = NeonServiceClient()
+    filesystem_client = FilesystemServiceClient(working_dir)
+    testing_client = TestingServiceClient(working_dir=working_dir)
+
+    saga_planner = SagaPlanner(
+        git_client=git_client,
+        neon_client=neon_client,
+        filesystem_client=filesystem_client,
+        testing_client=testing_client,
+        base_branch=base_branch,
+    )
+
+    async def orchestrate_saga() -> SagaExecution:
+        async def agent_executor(branch: str):
+            neon_branch = f"{branch}-db"
+            await filesystem_client.checkout_branch(branch)
+            await neon_client.activate_branch(neon_branch)
+            try:
+                task_args = task_args_base.copy()
+                task_args["branch"] = branch
+                task_args["neon_branch"] = neon_branch
+                return await agent.run(task, task_args)
+            finally:
+                with contextlib.suppress(Exception):
+                    await neon_client.deactivate_branch()
+
+        return await saga_planner.execute_agent_request(task, agent_executor)
+
     try:
-        task_args = {
-            "project_path": working_dir,
-            "issue": task,
-            "must_patch": "true" if must_patch else "false",
-            "patch_path": patch_path,
-        }
-
-        # Set up agent context for rich console if applicable
-        if selected_console_type == ConsoleType.RICH and hasattr(cli_console, "set_agent_context"):
-            cli_console.set_agent_context(agent, config.trae_agent, config_file, trajectory_file)
-
-        # Agent will handle starting the appropriate console
-        _ = asyncio.run(agent.run(task, task_args))
-
-        console.print(f"\n[green]Trajectory saved to: {agent.trajectory_file}[/green]")
+        saga_execution = asyncio.run(orchestrate_saga())
+        agent_execution = saga_execution.context.get("agent_result")
+        commit_hash = saga_execution.context.get("git_commit")
+        if agent_execution and getattr(agent_execution, "final_result", None):
+            console.print(f"\n[green]{agent_execution.final_result}[/green]")
+        if commit_hash:
+            console.print(f"[green]Committed changes at {commit_hash}[/green]")
+        console.print(
+            f"[green]Saga {saga_execution.saga_id} completed on branch {saga_execution.context.get('git_branch')}[/green]"
+        )
+        console.print(f"[green]Trajectory saved to: {agent.trajectory_file}[/green]")
 
     except KeyboardInterrupt:
         console.print("\n[yellow]Task execution interrupted by user[/yellow]")
         console.print(f"[blue]Partial trajectory saved to: {agent.trajectory_file}[/blue]")
         sys.exit(1)
+    except SagaCompensationError as exc:
+        console.print(f"\n[red]Rollback failed: {exc}[/red]")
+        console.print(f"[blue]Trajectory saved to: {agent.trajectory_file}[/blue]")
+        sys.exit(1)
+    except SagaExecutionError as exc:
+        console.print(f"\n[red]Saga execution failed: {exc}[/red]")
+        console.print("[yellow]Falling back to direct agent execution without saga orchestration.[/yellow]")
+        try:
+            agent_execution = asyncio.run(agent.run(task, task_args_base))
+        except Exception as fallback_exc:  # noqa: BLE001
+            console.print(f"[red]Fallback execution failed: {fallback_exc}[/red]")
+            console.print(f"[blue]Trajectory saved to: {agent.trajectory_file}[/blue]")
+            sys.exit(1)
+
+        if agent_execution and getattr(agent_execution, "final_result", None):
+            console.print(f"\n[green]{agent_execution.final_result}[/green]")
+        console.print(f"[green]Trajectory saved to: {agent.trajectory_file}[/green]")
+        sys.exit(0)
     except Exception as e:
         try:
             from docker.errors import DockerException

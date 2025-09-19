@@ -4,6 +4,7 @@
 """Base Agent class for LLM-based agents."""
 
 import contextlib
+import logging
 import os
 from abc import ABC, abstractmethod
 from typing import Union
@@ -19,6 +20,9 @@ from trae_agent.utils.config import AgentConfig, ModelConfig
 from trae_agent.utils.llm_clients.llm_basics import LLMMessage, LLMResponse
 from trae_agent.utils.llm_clients.llm_client import LLMClient
 from trae_agent.utils.trajectory_recorder import TrajectoryRecorder
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class BaseAgent(ABC):
@@ -39,10 +43,21 @@ class BaseAgent(ABC):
         self._max_steps = agent_config.max_steps
         self._initial_messages: list[LLMMessage] = []
         self._task: str = ""
-        self._tools: list[Tool] = [
-            tools_registry[tool_name](model_provider=self._model_config.model_provider.provider)
-            for tool_name in agent_config.tools
-        ]
+        self._tools: list[Tool] = []
+        missing_tools: list[str] = []
+        provider_name = self._model_config.model_provider.provider
+        for tool_name in agent_config.tools:
+            tool_cls = tools_registry.get(tool_name)
+            if tool_cls is None:
+                missing_tools.append(tool_name)
+                continue
+            self._tools.append(tool_cls(model_provider=provider_name))
+
+        if missing_tools:
+            LOGGER.warning(
+                "Skipping unavailable tools configured for agent: %s",
+                ", ".join(missing_tools),
+            )
         self.docker_keep = docker_keep
         self.docker_manager: DockerManager | None = None
         original_tool_executor = ToolExecutor(self._tools)

@@ -21,7 +21,7 @@ class MCPTool(Tool):
 
     @override
     def get_description(self) -> str:
-        return self.tool.description
+        return self.tool.description or f"MCP tool: {self.tool.name}"
 
     @override
     def get_parameters(self) -> list[ToolParameter]:
@@ -35,9 +35,9 @@ class MCPTool(Tool):
             for name, prop in properties.items():
                 tool_para = ToolParameter(
                     name=name,
-                    type=prop["type"],
+                    type=prop.get("type", "string"),
                     items=prop.get("items", None),
-                    description=prop["description"],
+                    description=prop.get("description", f"Parameter: {name}"),
                     required=name in required,
                 )
                 parameters.append(tool_para)
